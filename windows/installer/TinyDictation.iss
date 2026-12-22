@@ -41,6 +41,7 @@ Name: "autostart"; Description: "Запускать {#MyAppName} при вход
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\onnxruntime*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\download_models.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\tinyasr\LICENSE"; DestDir: "{app}"; DestName: "LICENSE-GPL3.txt"; Flags: ignoreversion
 
@@ -53,8 +54,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-; Download speech.model (TinyASR en-ru-uk) and vad.model (Silero VAD) next to TinyDictation.exe
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\download_models.ps1"" -TargetDir ""{app}"""; StatusMsg: "Скачивание моделей распознавания речи (~34 МБ)..."; Flags: runhidden waituntilterminated
+; Download speech.model (TinyASR), vad.model (Silero VAD), and mDeBERTa cleaner_fp16.onnx next to TinyDictation.exe
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\download_models.ps1"" -TargetDir ""{app}"""; StatusMsg: "Скачивание моделей распознавания и очистки текста (~580 МБ)..."; Flags: runhidden waituntilterminated
 ; Launch TinyDictation after installation finishes
 Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
@@ -62,3 +63,6 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}
 Type: files; Name: "{app}\speech.model"
 Type: files; Name: "{app}\speech.model.gz"
 Type: files; Name: "{app}\vad.model"
+Type: files; Name: "{app}\cleaner_fp16.onnx"
+Type: files; Name: "{app}\tokenizer.json"
+Type: files; Name: "{app}\cleaner_config.json"

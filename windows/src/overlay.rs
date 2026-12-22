@@ -37,7 +37,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    ClientToScreen, CreateRoundRectRgn, GetDC, GetMonitorInfoW, GetPixel,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
@@ -94,6 +95,8 @@ pub struct GlassOverlay {
     measured_h: f32,
     measured_content_h: f32,
     measured_line_count: u32,
+    is_light_backdrop: bool,
+    last_rgn_size: (i32, i32),
 }
 
 impl GlassOverlay {
@@ -174,6 +177,8 @@ impl GlassOverlay {
                 measured_h: SINGLE_LINE_HEIGHT,
                 measured_content_h: SINGLE_LINE_HEIGHT,
                 measured_line_count: 1,
+                is_light_backdrop: false,
+                last_rgn_size: (0, 0),
             };
             overlay.ensure_render_target()?;
             Ok(overlay)
@@ -207,19 +212,29 @@ impl GlassOverlay {
         let (x, y) = self.clamped_origin(self.current_w, self.current_h);
         self.current_x = x;
         self.current_y = y;
+        // Sample the target app's actual screen luminance behind the glass bar BEFORE showing it.
+        self.is_light_backdrop = sample_backdrop_is_light(
+            x.round() as i32,
+            y.round() as i32,
+            self.current_w.round() as i32,
+            self.current_h.round() as i32,
+        );
         self.last_frame_secs = self.now_secs();
         self.visible = true;
 
         unsafe {
+            let w_px = self.current_w.round() as i32;
+            let h_px = self.current_h.round() as i32;
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 x.round() as i32,
                 y.round() as i32,
-                self.current_w.round() as i32,
-                self.current_h.round() as i32,
+                w_px,
+                h_px,
                 SWP_NOACTIVATE,
             );
+            self.apply_rounded_region(w_px, h_px);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(self.hwnd, OVERLAY_TIMER_ID, 16, None);
         }
@@ -301,17 +316,20 @@ impl GlassOverlay {
 
         self.update_smooth_character_positions(dt);
 
+        let w_px = self.current_w.round().max(1.0) as i32;
+        let h_px = self.current_h.round().max(1.0) as i32;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 self.current_x.round() as i32,
                 self.current_y.round() as i32,
-                self.current_w.round() as i32,
-                self.current_h.round() as i32,
+                w_px,
+                h_px,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
+        self.apply_rounded_region(w_px, h_px);
 
         if let Some(rt) = &self.render_target {
             let _ = unsafe {
@@ -512,16 +530,27 @@ impl GlassOverlay {
             }
         }
 
-        // Crisp 0.75px specular glass rim that subtly brightens while speaking.
+        // Crisp 0.75px specular glass rim adapted to light or dark app behind the bar.
         let glow_boost = (self.state.smooth_audio_level * 1.4).min(1.0);
-        let rim_color = D2D1_COLOR_F {
-            r: 0.92 + 0.06 * glow_boost,
-            g: 0.88 + 0.04 * glow_boost,
-            b: 1.0,
-            a: 0.14 + 0.12 * glow_boost,
+        let rim_color = if self.is_light_backdrop {
+            D2D1_COLOR_F {
+                r: 0.36 + 0.14 * glow_boost,
+                g: 0.26 + 0.08 * glow_boost,
+                b: 0.58 + 0.14 * glow_boost,
+                a: 0.20 + 0.14 * glow_boost,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.92 + 0.06 * glow_boost,
+                g: 0.88 + 0.04 * glow_boost,
+                b: 1.0,
+                a: 0.14 + 0.12 * glow_boost,
+            }
         };
-        if let Ok(brush) = rt.CreateSolidColorBrush(&rim_color, None) {
-            rt.DrawRoundedRectangle(&rounded, &brush, 0.75, None);
+        unsafe {
+            if let Ok(brush) = rt.CreateSolidColorBrush(&rim_color, None) {
+                rt.DrawRoundedRectangle(&rounded, &brush, 0.85, None);
+            }
         }
     }
 
@@ -576,10 +605,30 @@ impl GlassOverlay {
         }
     }
 
+    fn base_text_rgba(&self) -> Rgba {
+        if self.is_light_backdrop {
+            Rgba { r: 0.09, g: 0.08, b: 0.15, a: 0.95 }
+        } else {
+            Rgba { r: 0.97, g: 0.97, b: 1.0, a: 0.97 }
+        }
+    }
+
+    fn apply_rounded_region(&mut self, w_px: i32, h_px: i32) {
+        if self.last_rgn_size == (w_px, h_px) {
+            return;
+        }
+        self.last_rgn_size = (w_px, h_px);
+        let diameter = ((CORNER_RADIUS * 2.0) as i32).min(h_px).max(4);
+        unsafe {
+            let hrgn = CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, diameter, diameter);
+            let _ = SetWindowRgn(self.hwnd, hrgn, true);
+        }
+    }
+
     unsafe fn draw_waiting_dots(&self, rt: &ID2D1HwndRenderTarget, now: f64) {
         let center_y = SINGLE_LINE_HEIGHT * 0.5;
         let start_x = LEFT_INDICATOR_SPACE + 4.0;
-        let base = Rgba { r: 0.96, g: 0.96, b: 1.0, a: 1.0 };
+        let base = self.base_text_rgba();
 
         for i in 0..3 {
             let wave = (0.5 + 0.5 * (now * 3.8 - (i as f64) * 0.75).sin()) as f32;
@@ -606,7 +655,7 @@ impl GlassOverlay {
     }
 
     unsafe fn draw_fading_ghosts(&self, rt: &ID2D1HwndRenderTarget, now: f64) {
-        let base = Rgba { r: 0.97, g: 0.97, b: 1.0, a: 1.0 };
+        let base = self.base_text_rgba();
         for ghost in &self.state.fading {
             let age = (now - ghost.faded_at).max(0.0);
             let progress = (age / 0.12).min(1.0) as f32;
@@ -635,7 +684,7 @@ impl GlassOverlay {
         if self.state.displayed.is_empty() {
             return;
         }
-        let base = Rgba { r: 0.97, g: 0.97, b: 1.0, a: 0.97 };
+        let base = self.base_text_rgba();
         let last_activity_age = now - self.state.last_change_time;
         let trail_decay = smooth_decay(last_activity_age, 0.25, 0.65);
         let total = self.state.displayed.len();
@@ -701,18 +750,21 @@ impl GlassOverlay {
                         rt.DrawText(&wide, &self.text_format, &g_rect, &glow_brush, Default::default(), Default::default());
                     }
                 }
-            } else if let Ok(shadow_brush) = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.30 * alpha },
-                None,
-            ) {
-                // Subtle crisp legibility shadow over crystal-clear glass.
-                let s_rect = D2D_RECT_F {
-                    left: rect.left,
-                    top: rect.top + 0.8,
-                    right: rect.right,
-                    bottom: rect.bottom + 0.8,
+            } else {
+                let shadow_color = if self.is_light_backdrop {
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.38 * alpha }
+                } else {
+                    D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.30 * alpha }
                 };
-                rt.DrawText(&wide, &self.text_format, &s_rect, &shadow_brush, Default::default(), Default::default());
+                if let Ok(shadow_brush) = rt.CreateSolidColorBrush(&shadow_color, None) {
+                    let s_rect = D2D_RECT_F {
+                        left: rect.left,
+                        top: rect.top + 0.8,
+                        right: rect.right,
+                        bottom: rect.bottom + 0.8,
+                    };
+                    rt.DrawText(&wide, &self.text_format, &s_rect, &shadow_brush, Default::default(), Default::default());
+                }
             }
 
             let c = interpolate_neon_purple(neon_intensity, base);
@@ -865,6 +917,36 @@ fn resolve_caret_anchor() -> (f32, f32, f32, RECT) {
             cursor.y as f32 + 18.0,
             work,
         )
+    }
+}
+
+fn sample_backdrop_is_light(x: i32, y: i32, w: i32, h: i32) -> bool {
+    unsafe {
+        let hdc = GetDC(HWND::default());
+        if hdc.0.is_null() {
+            return false;
+        }
+        let mut lum_sum = 0.0f64;
+        let mut count = 0u32;
+        for gx in 0..5 {
+            for gy in 0..3 {
+                let px = x + (w * (gx * 2 + 1)) / 10;
+                let py = y + (h * (gy * 2 + 1)) / 6;
+                let color = GetPixel(hdc, px, py);
+                if color.0 != 0xFFFF_FFFF {
+                    let r = (color.0 & 0xFF) as f64;
+                    let g = ((color.0 >> 8) & 0xFF) as f64;
+                    let b = ((color.0 >> 16) & 0xFF) as f64;
+                    lum_sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+                    count += 1;
+                }
+            }
+        }
+        let _ = ReleaseDC(HWND::default(), hdc);
+        if count == 0 {
+            return false;
+        }
+        (lum_sum / count as f64) > 0.54
     }
 }
 

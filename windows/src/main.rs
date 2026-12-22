@@ -7,6 +7,8 @@
 
 mod audio;
 #[cfg(windows)]
+mod cleaner;
+#[cfg(windows)]
 mod overlay;
 mod text_engine;
 
@@ -23,6 +25,7 @@ fn main() {
 #[cfg(windows)]
 mod win_app {
     use crate::audio::MicStream;
+    use crate::cleaner::ChunkedCleaner;
     use crate::overlay::GlassOverlay;
     use std::mem::{size_of, zeroed};
     use std::path::PathBuf;
@@ -261,10 +264,15 @@ mod win_app {
         hwnd_raw: isize,
     ) {
         thread::spawn(move || {
+            let mut cleaner = ChunkedCleaner::try_load();
             let mut session: Option<Session<'_>> = None;
             let mut committed = String::new();
             let mut partial = String::new();
+            let mut committed_words: Vec<Word> = Vec::new();
+            let mut partial_words: Vec<Word> = Vec::new();
             let mut has_words = false;
+            let mut last_commit_at: Option<Instant> = None;
+            let mut last_cleaned_count: usize = 0;
 
             loop {
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -274,7 +282,11 @@ mod win_app {
                             while audio_rx.try_recv().is_ok() {}
                             committed.clear();
                             partial.clear();
+                            committed_words.clear();
+                            partial_words.clear();
                             has_words = false;
+                            last_commit_at = None;
+                            last_cleaned_count = 0;
                             let mut opts = Options::default();
                             opts.beam = 4;
                             opts.low_cpu = false;
@@ -284,7 +296,11 @@ mod win_app {
                             session = None;
                             committed.clear();
                             partial.clear();
+                            committed_words.clear();
+                            partial_words.clear();
                             has_words = false;
+                            last_commit_at = None;
+                            last_cleaned_count = 0;
                             while audio_rx.try_recv().is_ok() {}
                         }
                         WorkerCmd::Finish => {
@@ -294,14 +310,33 @@ mod win_app {
                                         ev,
                                         &mut committed,
                                         &mut partial,
+                                        &mut committed_words,
+                                        &mut partial_words,
                                         &mut has_words,
                                     );
                                 }
                             }
-                            let final_text = format!("{committed}{partial}").trim().to_string();
+                            let raw_text = format!("{committed}{partial}").trim().to_string();
+                            let mut all_words = std::mem::take(&mut committed_words);
+                            all_words.extend(std::mem::take(&mut partial_words));
+
+                            let final_text = if !all_words.is_empty() {
+                                if let Some(c) = cleaner.as_mut() {
+                                    c.clean_asr_words(&all_words)
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or(raw_text)
+                                } else {
+                                    raw_text
+                                }
+                            } else {
+                                raw_text
+                            };
+
                             committed.clear();
                             partial.clear();
                             has_words = false;
+                            last_commit_at = None;
+                            last_cleaned_count = 0;
                             if let Ok(mut g) = shared.final_insert_text.lock() {
                                 *g = final_text;
                             }
@@ -323,8 +358,21 @@ mod win_app {
                             let events = s.push(&pcm);
                             let mut changed = false;
                             for ev in events {
-                                if apply_event(ev, &mut committed, &mut partial, &mut has_words) {
+                                let is_commit = matches!(ev, Event::Commit(_));
+                                if apply_event(
+                                    ev,
+                                    &mut committed,
+                                    &mut partial,
+                                    &mut committed_words,
+                                    &mut partial_words,
+                                    &mut has_words,
+                                ) {
                                     changed = true;
+                                    if is_commit {
+                                        last_commit_at = Some(Instant::now());
+                                    } else {
+                                        last_commit_at = None;
+                                    }
                                 }
                             }
                             if changed {
@@ -345,7 +393,39 @@ mod win_app {
                             }
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // On a long pause (>= 1.8s) with no active partial words, clean in-place in the glass bar.
+                        if session.is_some()
+                            && partial_words.is_empty()
+                            && !committed_words.is_empty()
+                            && committed_words.len() != last_cleaned_count
+                        {
+                            if let Some(ts) = last_commit_at {
+                                if ts.elapsed() >= Duration::from_millis(1800) {
+                                    if let Some(c) = cleaner.as_mut() {
+                                        if let Some(cleaned) = c.clean_asr_words(&committed_words) {
+                                            if !cleaned.is_empty() {
+                                                committed = cleaned;
+                                                last_cleaned_count = committed_words.len();
+                                                if let Ok(mut g) = shared.latest_text.lock() {
+                                                    *g = committed.clone();
+                                                }
+                                                unsafe {
+                                                    let _ = PostMessageW(
+                                                        HWND(hwnd_raw as *mut _),
+                                                        WM_APP_TEXT_UPDATE,
+                                                        WPARAM(0),
+                                                        LPARAM(0),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    last_commit_at = None;
+                                }
+                            }
+                        }
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -356,6 +436,8 @@ mod win_app {
         ev: Event,
         committed: &mut String,
         partial: &mut String,
+        committed_words: &mut Vec<Word>,
+        partial_words: &mut Vec<Word>,
         has_words: &mut bool,
     ) -> bool {
         match ev {
@@ -363,13 +445,16 @@ mod win_app {
                 let mut all = open;
                 all.extend(tail);
                 *partial = words_to_string(&all, *has_words);
+                *partial_words = all;
                 true
             }
             Event::Commit(words) => {
                 let text = words_to_string(&words, *has_words);
                 if !text.is_empty() {
                     committed.push_str(&text);
+                    committed_words.extend(words);
                     partial.clear();
+                    partial_words.clear();
                     *has_words = true;
                     true
                 } else {
@@ -378,7 +463,9 @@ mod win_app {
             }
             Event::Replace(words) => {
                 *committed = words_to_string(&words, false);
+                *committed_words = words;
                 partial.clear();
+                partial_words.clear();
                 *has_words = !committed.is_empty();
                 true
             }

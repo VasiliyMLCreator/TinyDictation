@@ -52,6 +52,7 @@ private final class LiquidGlassCanvasView: NSView {
     private var smoothAudioLevel: CGFloat = 0
     private var waitingForField = false
     private var maxBarHeight: CGFloat = 340
+    private var detectedLightBackdrop: Bool?
 
     private var cachedLines: [WrappedLine] = []
     private var cachedText = ""
@@ -75,6 +76,10 @@ private final class LiquidGlassCanvasView: NSView {
 
     func setWaitingForField(_ waiting: Bool) {
         waitingForField = waiting
+    }
+
+    func setDetectedLightBackdrop(_ isLight: Bool?) {
+        detectedLightBackdrop = isLight
     }
 
     func setMaxBarHeight(_ maxHeight: CGFloat) {
@@ -283,12 +288,23 @@ private final class LiquidGlassCanvasView: NSView {
 
         ctx.saveGState()
         let glowBoost = min(1.0, smoothAudioLevel * 1.4)
-        let rimColor = NSColor(
-            calibratedRed: 0.92 + 0.06 * glowBoost,
-            green: 0.88 + 0.04 * glowBoost,
-            blue: 1.0,
-            alpha: 0.14 + 0.12 * glowBoost
-        )
+        let isLight = isLightTheme()
+        let rimColor: NSColor
+        if isLight {
+            rimColor = NSColor(
+                calibratedRed: 0.36 + 0.14 * glowBoost,
+                green: 0.26 + 0.08 * glowBoost,
+                blue: 0.58 + 0.14 * glowBoost,
+                alpha: 0.18 + 0.12 * glowBoost
+            )
+        } else {
+            rimColor = NSColor(
+                calibratedRed: 0.92 + 0.06 * glowBoost,
+                green: 0.88 + 0.04 * glowBoost,
+                blue: 1.0,
+                alpha: 0.14 + 0.12 * glowBoost
+            )
+        }
         ctx.addPath(path)
         ctx.setStrokeColor(rimColor.cgColor)
         ctx.setLineWidth(0.75)
@@ -470,8 +486,10 @@ private final class LiquidGlassCanvasView: NSView {
                 let glowColor = NSColor(calibratedRed: 0.75, green: 0.24, blue: 1.0, alpha: glowAlpha)
                 ctx.setShadow(offset: .zero, blur: 3.5 + 8.5 * neonIntensity, color: glowColor.cgColor)
             } else {
-                // Crisp subtle legibility shadow over ultra-clear liquid glass.
-                let subtleShadow = NSColor.black.withAlphaComponent(0.24 * finalAlpha)
+                // Crisp subtle legibility shadow adapted to light or dark backdrop over clear glass.
+                let subtleShadow = isLightTheme()
+                    ? NSColor.white.withAlphaComponent(0.36 * finalAlpha)
+                    : NSColor.black.withAlphaComponent(0.26 * finalAlpha)
                 ctx.setShadow(offset: CGSize(width: 0, height: -0.5), blur: 2.2, color: subtleShadow.cgColor)
             }
 
@@ -496,12 +514,18 @@ private final class LiquidGlassCanvasView: NSView {
         return CGFloat(1.0 - eased)
     }
 
+    private func isLightTheme() -> Bool {
+        if let detectedLightBackdrop {
+            return detectedLightBackdrop
+        }
+        return effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .darkAqua
+    }
+
     private func baseTextColor() -> NSColor {
-        let resolved = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
-        if resolved == .darkAqua {
-            return NSColor(calibratedRed: 0.97, green: 0.97, blue: 1.0, alpha: 0.97)
-        } else {
+        if isLightTheme() {
             return NSColor(calibratedRed: 0.09, green: 0.08, blue: 0.14, alpha: 0.95)
+        } else {
+            return NSColor(calibratedRed: 0.97, green: 0.97, blue: 1.0, alpha: 0.97)
         }
     }
 
@@ -625,6 +649,7 @@ final class GlassInputOverlay {
             belowCaretTopY: anchorBottomEdgeY,
             size: currentSize
         )
+        canvas.setDetectedLightBackdrop(detectTargetBackdropIsLight(appKitFrame: targetFrame))
         currentOrigin = targetFrame.origin
 
         let startFrame = NSRect(x: targetFrame.origin.x, y: targetFrame.origin.y - 6, width: targetFrame.width, height: targetFrame.height)
@@ -778,6 +803,21 @@ final class GlassInputOverlay {
         let bottomAppKitY = primaryH - rect.maxY
         let preferredX = rect.minX - 14
         return (CGPoint(x: preferredX, y: topAppKitY + verticalGap), bottomAppKitY - verticalGap)
+    }
+
+    private func detectTargetBackdropIsLight(appKitFrame: NSRect) -> Bool? {
+        // Check the frontmost app's own AppleInterfaceStyle / appearance preference if overridden.
+        if let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           let appDefaults = UserDefaults(suiteName: bundleID) {
+            if let style = appDefaults.string(forKey: "AppleInterfaceStyle") {
+                return style.lowercased() != "dark"
+            }
+            if appDefaults.bool(forKey: "NSRequiresAquaSystemAppearance") {
+                return true
+            }
+        }
+        // Fallback: NSGlassEffectView's effectiveAppearance adapts to the backdrop automatically on macOS 26+.
+        return nil
     }
 
     private func primaryScreenHeight() -> CGFloat {
