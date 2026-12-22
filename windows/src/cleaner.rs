@@ -4,6 +4,7 @@
 //! timestamps, scores long texts in overlapping chunks with center weighting, and
 //! repairs punctuation/capitalization after deletions.
 
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use serde::Deserialize;
@@ -28,6 +29,7 @@ fn default_threshold() -> f32 {
 }
 
 pub struct ChunkedCleaner {
+    _env: Environment,
     session: Session,
     tokenizer: Tokenizer,
     cls_id: i64,
@@ -69,7 +71,8 @@ impl ChunkedCleaner {
         let cls_id = tokenizer.token_to_id("[CLS]").unwrap_or(1) as i64;
         let sep_id = tokenizer.token_to_id("[SEP]").unwrap_or(2) as i64;
 
-        let session = Session::builder()
+        let env = Environment::builder().build().ok()?;
+        let session = Session::builder(&env)
             .ok()?
             .with_intra_threads(4)
             .ok()?
@@ -77,6 +80,7 @@ impl ChunkedCleaner {
             .ok()?;
 
         Some(Self {
+            _env: env,
             session,
             tokenizer,
             cls_id,
