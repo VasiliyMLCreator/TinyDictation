@@ -192,7 +192,7 @@ impl ChunkedCleaner {
 
         let outputs = self
             .session
-            .run(ort::inputs!["input_ids" => ids_tensor, "attention_mask" => mask_tensor].ok()?)
+            .run(ort::inputs!["input_ids" => ids_tensor, "attention_mask" => mask_tensor])
             .ok()?;
 
         let (_shape, logits) = outputs["logits"].try_extract_tensor::<f32>().ok()?;
