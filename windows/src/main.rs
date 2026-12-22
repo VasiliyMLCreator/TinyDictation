@@ -70,7 +70,12 @@ mod win_app {
     const TRAY_UID: u32 = 1;
     const MENU_TOGGLE: usize = 1001;
     const MENU_INSERT: usize = 1002;
+    const MENU_LANG_RU_EN: usize = 1004;
+    const MENU_LANG_RU: usize = 1005;
+    const MENU_LANG_EN: usize = 1006;
     const MENU_QUIT: usize = 1003;
+
+    static LANG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=ru+en(start ru), 1=ru only, 2=en only
 
     static IS_RECORDING: AtomicBool = AtomicBool::new(false);
     static HOOK_TARGET_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -126,7 +131,7 @@ mod win_app {
 
         let models = match load_models() {
             Ok(m) => {
-                log_diag("TinyASR + Silero VAD loaded successfully");
+                log_diag(&format!("TinyASR + Silero VAD loaded successfully; langs={:?}", m.langs()));
                 Arc::new(m)
             }
             Err(msg) => {
@@ -202,8 +207,13 @@ mod win_app {
                             let _ = PostMessageW(hwnd, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
                         } else if ev == WM_RBUTTONUP {
                             if let Ok(menu) = CreatePopupMenu() {
+                                let mode = LANG_MODE.load(Ordering::SeqCst);
                                 let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, w!("Вкл/выкл диктовку (F8)"));
                                 let _ = AppendMenuW(menu, MF_STRING, MENU_INSERT, w!("Вставить текст (Enter)"));
+                                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                let _ = AppendMenuW(menu, MF_STRING, MENU_LANG_RU_EN, if mode == 0 { w!("✓ Язык: Русский + English") } else { w!("  Язык: Русский + English") });
+                                let _ = AppendMenuW(menu, MF_STRING, MENU_LANG_RU, if mode == 1 { w!("✓ Только Русский (RU)") } else { w!("  Только Русский (RU)") });
+                                let _ = AppendMenuW(menu, MF_STRING, MENU_LANG_EN, if mode == 2 { w!("✓ Только English (EN)") } else { w!("  Только English (EN)") });
                                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Выйти"));
                                 let mut pt = POINT::default();
@@ -220,6 +230,12 @@ mod win_app {
                             let _ = PostMessageW(hwnd, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
                         } else if cmd_id == MENU_INSERT {
                             let _ = PostMessageW(hwnd, WM_APP_CONFIRM, WPARAM(0), LPARAM(0));
+                        } else if cmd_id == MENU_LANG_RU_EN {
+                            LANG_MODE.store(0, Ordering::SeqCst);
+                        } else if cmd_id == MENU_LANG_RU {
+                            LANG_MODE.store(1, Ordering::SeqCst);
+                        } else if cmd_id == MENU_LANG_EN {
+                            LANG_MODE.store(2, Ordering::SeqCst);
                         } else if cmd_id == MENU_QUIT {
                             PostQuitMessage(0);
                         }
@@ -391,7 +407,21 @@ mod win_app {
                             let mut opts = Options::default();
                             opts.beam = 4;
                             opts.low_cpu = false;
-                            session = Some(Session::new(&models, &["en", "ru"], opts));
+                            let mode = LANG_MODE.load(Ordering::SeqCst);
+                            session = Some(match mode {
+                                1 => {
+                                    opts.start_lang = "ru".to_string();
+                                    Session::new(&models, &["ru"], opts)
+                                }
+                                2 => {
+                                    opts.start_lang = "en".to_string();
+                                    Session::new(&models, &["en"], opts)
+                                }
+                                _ => {
+                                    opts.start_lang = "ru".to_string();
+                                    Session::new(&models, &["ru", "en"], opts)
+                                }
+                            });
                         }
                         WorkerCmd::Cancel => {
                             session = None;

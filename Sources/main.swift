@@ -378,7 +378,7 @@ final class Dictation: NSObject, NSApplicationDelegate {
                 }
                 return
             }
-            guard let session = "en,ru".withCString({ asrNew(models, $0, nil, nil, 4, 0) }) else {
+            guard let session = "en,ru".withCString({ langs in "ru".withCString({ start in asrNew(models, langs, start, nil, 4, 0) }) }) else {
                 DispatchQueue.main.async {
                     self.busy = false
                     self.overlay.hide(after: 0)

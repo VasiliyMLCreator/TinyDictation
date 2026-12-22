@@ -128,14 +128,36 @@ fn resample_linear(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
         return input.to_vec();
     }
     let ratio = out_rate as f64 / in_rate as f64;
-    let out_len = ((input.len() as f64) * ratio).round() as usize;
+    let out_len = ((input.len() as f64) * ratio).floor() as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = (i as f64) / ratio;
-        let idx = (src_pos.floor() as usize).min(input.len() - 1);
-        let next = (idx + 1).min(input.len() - 1);
-        let frac = (src_pos - idx as f64) as f32;
-        out.push(input[idx] * (1.0 - frac) + input[next] * frac);
+
+    if in_rate > out_rate {
+        // Area-averaging (boxcar low-pass) downsampling prevents high-frequency aliasing on 48kHz/44.1kHz WASAPI mics.
+        let step = in_rate as f64 / out_rate as f64;
+        for i in 0..out_len {
+            let start = (i as f64) * step;
+            let end = ((i + 1) as f64) * step;
+            let idx0 = (start.floor() as usize).min(input.len() - 1);
+            let idx1 = (end.ceil() as usize).min(input.len());
+            let mut sum = 0.0f32;
+            let mut count = 0u32;
+            for j in idx0..idx1 {
+                sum += input[j];
+                count += 1;
+            }
+            out.push(if count > 0 { sum / count as f32 } else { input[idx0] });
+        }
+    } else {
+        for i in 0..out_len {
+            let src_pos = (i as f64) / ratio;
+            let idx = (src_pos.floor() as usize).min(input.len() - 1);
+            let next = (idx + 1).min(input.len() - 1);
+            let frac = (src_pos - idx as f64) as f32;
+            out.push(input[idx] * (1.0 - frac) + input[next] * frac);
+        }
     }
     out
 }
