@@ -31,7 +31,7 @@ impl MicStream {
             eprintln!("Audio input error: {err}");
         };
 
-        let mut process_mono = move |mono: &[f32]| {
+        let process_mono = move |mono: &[f32]| {
             if mono.is_empty() {
                 return;
             }

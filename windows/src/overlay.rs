@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{PCWSTR, s, w};
+use windows::core::{s, w};
 
 const OVERLAY_TIMER_ID: usize = 101;
 const VERTICAL_GAP: f32 = 12.0;
@@ -764,48 +764,50 @@ impl Drop for GlassOverlay {
 }
 
 unsafe fn apply_liquid_glass_backdrop(hwnd: HWND) {
-    // Enable full-window alpha compositing with DWM.
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    };
-    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    unsafe {
+        // Enable full-window alpha compositing with DWM.
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-    // Windows 11 rounded corners + transient acrylic glass backdrop.
-    let corner = DWMWCP_ROUND;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-    );
+        // Windows 11 rounded corners + transient acrylic glass backdrop.
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
 
-    let backdrop = DWMSBT_TRANSIENTWINDOW;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_SYSTEMBACKDROP_TYPE,
-        (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
-        size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-    );
+        let backdrop = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
 
-    // Windows 10 & 11 crystal-clear acrylic blur behind with near-zero tint alpha (0x02).
-    if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
-        if let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
-            let set_comp: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
-            let mut policy = AccentPolicy {
-                accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                accent_flags: 2,
-                gradient_color: 0x02_000000, // ~1% alpha for pure crystal-clear glass
-                animation_id: 0,
-            };
-            let mut data = WindowCompositionAttribData {
-                attrib: 19, // WCA_ACCENT_POLICY
-                pv_data: (&mut policy as *mut AccentPolicy).cast(),
-                cb_data: size_of::<AccentPolicy>(),
-            };
-            let _ = set_comp(hwnd, &mut data);
+        // Windows 10 & 11 crystal-clear acrylic blur behind with near-zero tint alpha (0x02).
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+            if let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) {
+                let set_comp: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+                let mut policy = AccentPolicy {
+                    accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                    accent_flags: 2,
+                    gradient_color: 0x02_000000, // ~1% alpha for pure crystal-clear glass
+                    animation_id: 0,
+                };
+                let mut data = WindowCompositionAttribData {
+                    attrib: 19, // WCA_ACCENT_POLICY
+                    pv_data: (&mut policy as *mut AccentPolicy).cast(),
+                    cb_data: size_of::<AccentPolicy>(),
+                };
+                let _ = set_comp(hwnd, &mut data);
+            }
         }
     }
 }
@@ -890,5 +892,5 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

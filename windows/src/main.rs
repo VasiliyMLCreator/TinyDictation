@@ -27,7 +27,7 @@ mod win_app {
     use std::mem::{size_of, zeroed};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -46,7 +46,7 @@ mod win_app {
         TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT,
         WM_SYSKEYDOWN, WM_TIMER,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::PCWSTR;
 
     const WM_APP_TOGGLE: u32 = WM_APP + 1;
     const WM_APP_CONFIRM: u32 = WM_APP + 2;
@@ -110,7 +110,7 @@ mod win_app {
                 .unwrap_or_default()
         };
 
-        let mut mic: Option<MicStream> = None;
+        let mut _mic: Option<MicStream> = None;
         let mut target_fg: Option<HWND> = None;
         let mut last_toggle = Instant::now() - Duration::from_secs(1);
 
@@ -131,7 +131,7 @@ mod win_app {
                         last_toggle = Instant::now();
                         if IS_RECORDING.load(Ordering::SeqCst) {
                             IS_RECORDING.store(false, Ordering::SeqCst);
-                            mic = None;
+                            _mic = None;
                             let _ = cmd_tx.send(WorkerCmd::Cancel);
                             overlay.hide();
                         } else {
@@ -152,7 +152,7 @@ mod win_app {
                                 );
                             }) {
                                 Ok(stream) => {
-                                    mic = Some(stream);
+                                    _mic = Some(stream);
                                     IS_RECORDING.store(true, Ordering::SeqCst);
                                 }
                                 Err(err) => {
@@ -165,7 +165,7 @@ mod win_app {
                     }
                     WM_APP_CONFIRM => {
                         if IS_RECORDING.swap(false, Ordering::SeqCst) {
-                            mic = None;
+                            _mic = None;
                             let _ = cmd_tx.send(WorkerCmd::Finish);
                         }
                     }
@@ -388,8 +388,10 @@ mod win_app {
 
     unsafe fn any_modifier_down() -> bool {
         let keys = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
-        keys.iter()
-            .any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0)
+        unsafe {
+            keys.iter()
+                .any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0)
+        }
     }
 
     unsafe extern "system" fn low_level_keyboard_proc(
@@ -397,21 +399,23 @@ mod win_app {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
-            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let target = HWND(HOOK_TARGET_HWND.load(Ordering::SeqCst) as *mut _);
-            if !target.0.is_null() && !any_modifier_down() {
-                if kb.vkCode == VK_F8.0 as u32 {
-                    let _ = PostMessageW(target, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
-                    return LRESULT(1);
-                }
-                if kb.vkCode == VK_RETURN.0 as u32 && IS_RECORDING.load(Ordering::SeqCst) {
-                    let _ = PostMessageW(target, WM_APP_CONFIRM, WPARAM(0), LPARAM(0));
-                    return LRESULT(1);
+        unsafe {
+            if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let target = HWND(HOOK_TARGET_HWND.load(Ordering::SeqCst) as *mut _);
+                if !target.0.is_null() && !any_modifier_down() {
+                    if kb.vkCode == VK_F8.0 as u32 {
+                        let _ = PostMessageW(target, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                    if kb.vkCode == VK_RETURN.0 as u32 && IS_RECORDING.load(Ordering::SeqCst) {
+                        let _ = PostMessageW(target, WM_APP_CONFIRM, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
                 }
             }
+            CallNextHookEx(None, code, wparam, lparam)
         }
-        CallNextHookEx(None, code, wparam, lparam)
     }
 
     fn send_unicode_text(text: &str) {
