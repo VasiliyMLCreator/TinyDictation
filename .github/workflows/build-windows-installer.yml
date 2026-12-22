@@ -1,0 +1,49 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'windows/**'
+      - 'tinyasr/**'
+      - 'assets/AppIcon.ico'
+      - '.github/workflows/build-windows-installer.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            windows/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('windows/Cargo.toml', 'tinyasr/Cargo.toml') }}
+
+      - name: Build TinyDictation.exe
+        working-directory: windows
+        run: cargo build --release
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup --no-progress -y
+
+      - name: Build TinyDictation-Setup.exe
+        working-directory: windows
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\TinyDictation.iss"
+
+      - name: Upload TinyDictation-Setup.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TinyDictation-Windows-Installer
+          path: windows/dist/TinyDictation-Setup.exe
+          if-no-files-found: error

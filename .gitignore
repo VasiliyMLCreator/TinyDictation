@@ -1,0 +1,29 @@
+# macOS & OS files
+.DS_Store
+Icon?
+
+# Rust build artifacts
+tinyasr/target/
+windows/target/
+windows/dist/
+
+# Python venv & caches
+cleaner/.venv/
+**/__pycache__/
+*.pyc
+
+# Large ML weights, checkpoints, exported ONNX, and generated datasets
+cleaner/base_model/
+cleaner/checkpoints/
+cleaner/exported/
+cleaner/data/
+*.model
+*.model.gz
+*.onnx
+*.bin
+*.safetensors
+*.tzf
+*.tzf.gz
+
+# Optional generated preview PNG (keep SVG, ICNS, ICO)
+assets/AppIcon-1024.png
