@@ -71,7 +71,7 @@ impl ChunkedCleaner {
         let cls_id = tokenizer.token_to_id("[CLS]").unwrap_or(1) as i64;
         let sep_id = tokenizer.token_to_id("[SEP]").unwrap_or(2) as i64;
 
-        let env = Environment::builder().build().ok()?;
+        let env = ort::init().with_name("TinyDictation").build().ok()?;
         let session = Session::builder(&env)
             .ok()?
             .with_intra_threads(4)
