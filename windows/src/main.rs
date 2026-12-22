@@ -7,8 +7,6 @@
 
 mod audio;
 #[cfg(windows)]
-mod cleaner;
-#[cfg(windows)]
 mod overlay;
 mod text_engine;
 
@@ -25,7 +23,6 @@ fn main() {
 #[cfg(windows)]
 mod win_app {
     use crate::audio::MicStream;
-    use crate::cleaner::ChunkedCleaner;
     use crate::overlay::GlassOverlay;
     use std::mem::{size_of, zeroed};
     use std::path::PathBuf;
@@ -40,22 +37,40 @@ mod win_app {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, SendInput, VK_CONTROL, VK_F8, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
-        VK_SHIFT,
+        KEYEVENTF_UNICODE, MOD_NOREPEAT, RegisterHotKey, SendInput, UnregisterHotKey, VK_CONTROL,
+        VK_F8, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    };
+    use windows::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT,
-        MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, SetForegroundWindow, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_QUIT,
-        WM_SYSKEYDOWN, WM_TIMER,
+        AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, DispatchMessageW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, HHOOK, IDI_APPLICATION, KBDLLHOOKSTRUCT, LoadIconW,
+        MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage,
+        SetForegroundWindow, SetWindowsHookExW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_KEYDOWN,
+        WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
     };
-    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::POINT;
+    use windows::core::{PCWSTR, w};
 
     const WM_APP_TOGGLE: u32 = WM_APP + 1;
     const WM_APP_CONFIRM: u32 = WM_APP + 2;
     const WM_APP_TEXT_UPDATE: u32 = WM_APP + 3;
     const WM_APP_AUDIO_LEVEL: u32 = WM_APP + 4;
     const WM_APP_INSERT_READY: u32 = WM_APP + 5;
+    const WM_APP_TRAY: u32 = WM_APP + 6;
+    const WM_APP_TRAY_QUEUED: u32 = WM_APP + 10;
+    const WM_APP_CMD_QUEUED: u32 = WM_APP + 11;
+    const WM_HOTKEY: u32 = 0x0312;
+
+    const HOTKEY_F8_ID: i32 = 1;
+    const HOTKEY_ENTER_ID: i32 = 2;
+    const TRAY_UID: u32 = 1;
+    const MENU_TOGGLE: usize = 1001;
+    const MENU_INSERT: usize = 1002;
+    const MENU_QUIT: usize = 1003;
 
     static IS_RECORDING: AtomicBool = AtomicBool::new(false);
     static HOOK_TARGET_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -72,22 +87,62 @@ mod win_app {
         final_insert_text: Mutex<String>,
     }
 
+    fn log_diag(msg: &str) {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            let log_path = dir.join("tinydictation.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{msg}");
+            }
+        }
+    }
+
+    fn set_tray_icon(hwnd: HWND, action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, tip: &str) {
+        unsafe {
+            let hmod = GetModuleHandleW(None).unwrap_or_default();
+            // Resource ID 1 is embedded by winresource::set_icon; fallback to default app icon.
+            let icon = LoadIconW(hmod, PCWSTR(1 as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .unwrap_or_default();
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_APP_TRAY;
+            nid.hIcon = icon;
+            for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+                *dst = src;
+            }
+            let _ = Shell_NotifyIconW(action, &nid);
+        }
+    }
+
     pub fn run() {
+        log_diag("=== TinyDictation Windows starting ===");
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
 
         let models = match load_models() {
-            Ok(m) => Arc::new(m),
+            Ok(m) => {
+                log_diag("TinyASR + Silero VAD loaded successfully");
+                Arc::new(m)
+            }
             Err(msg) => {
+                log_diag(&format!("Model load error: {msg}"));
                 show_error(&msg);
                 return;
             }
         };
 
         let mut overlay = match GlassOverlay::new() {
-            Ok(o) => o,
+            Ok(o) => {
+                log_diag("GlassOverlay created");
+                o
+            }
             Err(e) => {
+                log_diag(&format!("GlassOverlay error: {e}"));
                 show_error(&format!("Не удалось создать стеклянное окно: {e}"));
                 return;
             }
@@ -95,6 +150,11 @@ mod win_app {
 
         let hwnd = overlay.hwnd();
         HOOK_TARGET_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        set_tray_icon(hwnd, NIM_ADD, "TinyDictation — F8: диктовка, Enter: вставить");
+
+        // Register standard Win32 F8 hotkey (works even if antivirus blocks WH_KEYBOARD_LL).
+        let f8_reg = unsafe { RegisterHotKey(hwnd, HOTKEY_F8_ID, MOD_NOREPEAT, VK_F8.0 as u32) };
+        log_diag(&format!("RegisterHotKey(F8) ok={}", f8_reg.is_ok()));
 
         let shared = Arc::new(SharedUi {
             latest_text: Mutex::new(String::new()),
@@ -112,6 +172,7 @@ mod win_app {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
                 .unwrap_or_default()
         };
+        log_diag(&format!("WH_KEYBOARD_LL installed={}", !hook.0.is_null()));
 
         let mut _mic: Option<MicStream> = None;
         let mut target_fg: Option<HWND> = None;
@@ -127,17 +188,57 @@ mod win_app {
                     WM_TIMER => {
                         overlay.on_timer();
                     }
+                    WM_HOTKEY => {
+                        let id = msg.wParam.0 as i32;
+                        if id == HOTKEY_F8_ID {
+                            let _ = PostMessageW(hwnd, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
+                        } else if id == HOTKEY_ENTER_ID && IS_RECORDING.load(Ordering::SeqCst) {
+                            let _ = PostMessageW(hwnd, WM_APP_CONFIRM, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    WM_APP_TRAY | WM_APP_TRAY_QUEUED => {
+                        let ev = (msg.lParam.0 & 0xFFFF) as u32;
+                        if ev == WM_LBUTTONUP {
+                            let _ = PostMessageW(hwnd, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
+                        } else if ev == WM_RBUTTONUP {
+                            if let Ok(menu) = CreatePopupMenu() {
+                                let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, w!("Вкл/выкл диктовку (F8)"));
+                                let _ = AppendMenuW(menu, MF_STRING, MENU_INSERT, w!("Вставить текст (Enter)"));
+                                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Выйти"));
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+                                let _ = DestroyMenu(menu);
+                            }
+                        }
+                    }
+                    WM_COMMAND | WM_APP_CMD_QUEUED => {
+                        let cmd_id = msg.wParam.0 & 0xFFFF;
+                        if cmd_id == MENU_TOGGLE {
+                            let _ = PostMessageW(hwnd, WM_APP_TOGGLE, WPARAM(0), LPARAM(0));
+                        } else if cmd_id == MENU_INSERT {
+                            let _ = PostMessageW(hwnd, WM_APP_CONFIRM, WPARAM(0), LPARAM(0));
+                        } else if cmd_id == MENU_QUIT {
+                            PostQuitMessage(0);
+                        }
+                    }
                     WM_APP_TOGGLE => {
                         if last_toggle.elapsed() < Duration::from_millis(220) {
                             continue;
                         }
                         last_toggle = Instant::now();
                         if IS_RECORDING.load(Ordering::SeqCst) {
+                            log_diag("Dictation cancelled (F8)");
                             IS_RECORDING.store(false, Ordering::SeqCst);
+                            let _ = UnregisterHotKey(hwnd, HOTKEY_ENTER_ID);
                             _mic = None;
                             let _ = cmd_tx.send(WorkerCmd::Cancel);
                             overlay.hide();
+                            set_tray_icon(hwnd, NIM_MODIFY, "TinyDictation — F8: диктовка, Enter: вставить");
                         } else {
+                            log_diag("Dictation started (F8)");
                             target_fg = Some(GetForegroundWindow());
                             overlay.show_near_cursor();
                             let _ = cmd_tx.send(WorkerCmd::Start);
@@ -157,8 +258,11 @@ mod win_app {
                                 Ok(stream) => {
                                     _mic = Some(stream);
                                     IS_RECORDING.store(true, Ordering::SeqCst);
+                                    let _ = RegisterHotKey(hwnd, HOTKEY_ENTER_ID, MOD_NOREPEAT, VK_RETURN.0 as u32);
+                                    set_tray_icon(hwnd, NIM_MODIFY, "TinyDictation — Запись... (Enter — вставить)");
                                 }
                                 Err(err) => {
+                                    log_diag(&format!("Mic error: {err}"));
                                     overlay.hide();
                                     let _ = cmd_tx.send(WorkerCmd::Cancel);
                                     show_error(&err);
@@ -168,8 +272,11 @@ mod win_app {
                     }
                     WM_APP_CONFIRM => {
                         if IS_RECORDING.swap(false, Ordering::SeqCst) {
+                            log_diag("Dictation confirmed (Enter)");
+                            let _ = UnregisterHotKey(hwnd, HOTKEY_ENTER_ID);
                             _mic = None;
                             let _ = cmd_tx.send(WorkerCmd::Finish);
+                            set_tray_icon(hwnd, NIM_MODIFY, "TinyDictation — F8: диктовка, Enter: вставить");
                         }
                     }
                     WM_APP_TEXT_UPDATE => {
@@ -189,6 +296,7 @@ mod win_app {
                             .lock()
                             .map(|mut g| std::mem::take(&mut *g))
                             .unwrap_or_default();
+                        log_diag(&format!("Inserting text len={}", text.chars().count()));
                         if !text.is_empty() {
                             if let Some(fg) = target_fg {
                                 if !fg.0.is_null() {
@@ -208,6 +316,9 @@ mod win_app {
                 }
             }
 
+            let _ = UnregisterHotKey(hwnd, HOTKEY_F8_ID);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ENTER_ID);
+            set_tray_icon(hwnd, NIM_DELETE, "");
             if !hook.0.is_null() {
                 let _ = UnhookWindowsHookEx(hook);
             }
@@ -264,29 +375,19 @@ mod win_app {
         hwnd_raw: isize,
     ) {
         thread::spawn(move || {
-            let mut cleaner = ChunkedCleaner::try_load();
             let mut session: Option<Session<'_>> = None;
             let mut committed = String::new();
             let mut partial = String::new();
-            let mut committed_words: Vec<Word> = Vec::new();
-            let mut partial_words: Vec<Word> = Vec::new();
             let mut has_words = false;
-            let mut last_commit_at: Option<Instant> = None;
-            let mut last_cleaned_count: usize = 0;
 
             loop {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         WorkerCmd::Start => {
-                            // Drain any stale audio chunks.
                             while audio_rx.try_recv().is_ok() {}
                             committed.clear();
                             partial.clear();
-                            committed_words.clear();
-                            partial_words.clear();
                             has_words = false;
-                            last_commit_at = None;
-                            last_cleaned_count = 0;
                             let mut opts = Options::default();
                             opts.beam = 4;
                             opts.low_cpu = false;
@@ -296,11 +397,7 @@ mod win_app {
                             session = None;
                             committed.clear();
                             partial.clear();
-                            committed_words.clear();
-                            partial_words.clear();
                             has_words = false;
-                            last_commit_at = None;
-                            last_cleaned_count = 0;
                             while audio_rx.try_recv().is_ok() {}
                         }
                         WorkerCmd::Finish => {
@@ -310,33 +407,14 @@ mod win_app {
                                         ev,
                                         &mut committed,
                                         &mut partial,
-                                        &mut committed_words,
-                                        &mut partial_words,
                                         &mut has_words,
                                     );
                                 }
                             }
-                            let raw_text = format!("{committed}{partial}").trim().to_string();
-                            let mut all_words = std::mem::take(&mut committed_words);
-                            all_words.extend(std::mem::take(&mut partial_words));
-
-                            let final_text = if !all_words.is_empty() {
-                                if let Some(c) = cleaner.as_mut() {
-                                    c.clean_asr_words(&all_words)
-                                        .filter(|t| !t.is_empty())
-                                        .unwrap_or(raw_text)
-                                } else {
-                                    raw_text
-                                }
-                            } else {
-                                raw_text
-                            };
-
+                            let final_text = format!("{committed}{partial}").trim().to_string();
                             committed.clear();
                             partial.clear();
                             has_words = false;
-                            last_commit_at = None;
-                            last_cleaned_count = 0;
                             if let Ok(mut g) = shared.final_insert_text.lock() {
                                 *g = final_text;
                             }
@@ -358,21 +436,8 @@ mod win_app {
                             let events = s.push(&pcm);
                             let mut changed = false;
                             for ev in events {
-                                let is_commit = matches!(ev, Event::Commit(_));
-                                if apply_event(
-                                    ev,
-                                    &mut committed,
-                                    &mut partial,
-                                    &mut committed_words,
-                                    &mut partial_words,
-                                    &mut has_words,
-                                ) {
+                                if apply_event(ev, &mut committed, &mut partial, &mut has_words) {
                                     changed = true;
-                                    if is_commit {
-                                        last_commit_at = Some(Instant::now());
-                                    } else {
-                                        last_commit_at = None;
-                                    }
                                 }
                             }
                             if changed {
@@ -393,39 +458,7 @@ mod win_app {
                             }
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // On a long pause (>= 1.8s) with no active partial words, clean in-place in the glass bar.
-                        if session.is_some()
-                            && partial_words.is_empty()
-                            && !committed_words.is_empty()
-                            && committed_words.len() != last_cleaned_count
-                        {
-                            if let Some(ts) = last_commit_at {
-                                if ts.elapsed() >= Duration::from_millis(1800) {
-                                    if let Some(c) = cleaner.as_mut() {
-                                        if let Some(cleaned) = c.clean_asr_words(&committed_words) {
-                                            if !cleaned.is_empty() {
-                                                committed = cleaned;
-                                                last_cleaned_count = committed_words.len();
-                                                if let Ok(mut g) = shared.latest_text.lock() {
-                                                    *g = committed.clone();
-                                                }
-                                                unsafe {
-                                                    let _ = PostMessageW(
-                                                        HWND(hwnd_raw as *mut _),
-                                                        WM_APP_TEXT_UPDATE,
-                                                        WPARAM(0),
-                                                        LPARAM(0),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    last_commit_at = None;
-                                }
-                            }
-                        }
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -436,8 +469,6 @@ mod win_app {
         ev: Event,
         committed: &mut String,
         partial: &mut String,
-        committed_words: &mut Vec<Word>,
-        partial_words: &mut Vec<Word>,
         has_words: &mut bool,
     ) -> bool {
         match ev {
@@ -445,16 +476,13 @@ mod win_app {
                 let mut all = open;
                 all.extend(tail);
                 *partial = words_to_string(&all, *has_words);
-                *partial_words = all;
                 true
             }
             Event::Commit(words) => {
                 let text = words_to_string(&words, *has_words);
                 if !text.is_empty() {
                     committed.push_str(&text);
-                    committed_words.extend(words);
                     partial.clear();
-                    partial_words.clear();
                     *has_words = true;
                     true
                 } else {
@@ -463,9 +491,7 @@ mod win_app {
             }
             Event::Replace(words) => {
                 *committed = words_to_string(&words, false);
-                *committed_words = words;
                 partial.clear();
-                partial_words.clear();
                 *has_words = !committed.is_empty();
                 true
             }

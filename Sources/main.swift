@@ -17,9 +17,6 @@ private let logger = Logger(subsystem: "local.vasiliy.dictation", category: "app
 final class Dictation: NSObject, NSApplicationDelegate {
     var status: NSStatusItem!
     var overlay: GlassInputOverlay!
-    var cleaner: TextCleanerClient!
-    var smartCleanupMenuItem: NSMenuItem?
-    var smartCleanupEnabled = true
     let queue = DispatchQueue(label: "local.dictation.inference", qos: .userInitiated)
     var models: OpaquePointer?
     var session: OpaquePointer?
@@ -55,28 +52,18 @@ final class Dictation: NSObject, NSApplicationDelegate {
 
     var overlayCommitted = ""
     var overlayPartial = ""
-    var committedWords: [[String: Any]] = []
-    var partialWords: [[String: Any]] = []
-    var pauseCleanTimer: Timer?
-    var lastCleanedWordCount = 0
 
     private let hotkeySignature: OSType = 0x54415352 // 'TASR'
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         overlay = GlassInputOverlay()
-        cleaner = TextCleanerClient()
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setTitle("🎙")
 
         let menu = NSMenu()
         menu.addItem(withTitle: "Вкл/выкл диктовку  F8", action: #selector(toggleDictation), keyEquivalent: "")
         menu.addItem(withTitle: "Вставить текст  ↩", action: #selector(confirmAndInsert), keyEquivalent: "")
-        menu.addItem(.separator())
-        let cleanItem = NSMenuItem(title: "Умная очистка (mDeBERTa)", action: #selector(toggleSmartCleanup), keyEquivalent: "")
-        cleanItem.state = .on
-        menu.addItem(cleanItem)
-        smartCleanupMenuItem = cleanItem
         menu.addItem(.separator())
         menu.addItem(withTitle: "Выйти", action: #selector(quit), keyEquivalent: "")
         status.menu = menu
@@ -231,32 +218,6 @@ final class Dictation: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func toggleSmartCleanup() {
-        smartCleanupEnabled.toggle()
-        smartCleanupMenuItem?.state = smartCleanupEnabled ? .on : .off
-    }
-
-    func schedulePauseCleanup() {
-        pauseCleanTimer?.invalidate()
-        pauseCleanTimer = nil
-        guard smartCleanupEnabled, recording, !committedWords.isEmpty, partialWords.isEmpty else { return }
-        guard committedWords.count != lastCleanedWordCount else { return }
-
-        let activeGen = currentGeneration()
-        pauseCleanTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: false) { [weak self] _ in
-            guard let self, self.recording, activeGen == self.currentGeneration(), self.partialWords.isEmpty else { return }
-            let wordsSnapshot = self.committedWords
-            let fallback = self.overlayCommitted
-            guard !wordsSnapshot.isEmpty else { return }
-            self.cleaner.clean(words: wordsSnapshot, fallbackText: fallback) { cleaned in
-                guard self.recording, activeGen == self.currentGeneration(), self.partialWords.isEmpty else { return }
-                self.lastCleanedWordCount = wordsSnapshot.count
-                self.overlayCommitted = cleaned
-                self.refreshOverlayText()
-            }
-        }
-    }
-
     func refreshOverlayText() {
         let combined = overlayCommitted + overlayPartial
         let display = String(combined.drop(while: { $0 == " " }))
@@ -399,11 +360,6 @@ final class Dictation: NSObject, NSApplicationDelegate {
         targetNeedsSpace = target?.3 ?? false
         overlayCommitted = ""
         overlayPartial = ""
-        committedWords.removeAll()
-        partialWords.removeAll()
-        lastCleanedWordCount = 0
-        pauseCleanTimer?.invalidate()
-        pauseCleanTimer = nil
 
         generationLock.lock()
         generation &+= 1
@@ -527,10 +483,7 @@ final class Dictation: NSObject, NSApplicationDelegate {
                 let text = wordsText(words)
                 DispatchQueue.main.sync {
                     if eventGeneration == self.currentGeneration() {
-                        self.partialWords = words
                         self.overlayPartial = text
-                        self.pauseCleanTimer?.invalidate()
-                        self.pauseCleanTimer = nil
                         self.refreshOverlayText()
                     }
                 }
@@ -539,12 +492,9 @@ final class Dictation: NSObject, NSApplicationDelegate {
                 guard !text.isEmpty else { continue }
                 DispatchQueue.main.sync {
                     if eventGeneration == self.currentGeneration() {
-                        self.committedWords.append(contentsOf: words)
-                        self.partialWords.removeAll()
                         self.overlayCommitted += text
                         self.overlayPartial = ""
                         self.refreshOverlayText()
-                        self.schedulePauseCleanup()
                     }
                 }
                 hasWords = true
@@ -568,11 +518,6 @@ final class Dictation: NSObject, NSApplicationDelegate {
 
         overlayCommitted = ""
         overlayPartial = ""
-        committedWords.removeAll()
-        partialWords.removeAll()
-        lastCleanedWordCount = 0
-        pauseCleanTimer?.invalidate()
-        pauseCleanTimer = nil
         overlay.hide(after: 0)
         setTitle("🎙")
 
@@ -593,9 +538,6 @@ final class Dictation: NSObject, NSApplicationDelegate {
         unregisterEnterHotkeys()
         setTitle("⏳")
 
-        pauseCleanTimer?.invalidate()
-        pauseCleanTimer = nil
-
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
@@ -609,31 +551,17 @@ final class Dictation: NSObject, NSApplicationDelegate {
             }
             DispatchQueue.main.async {
                 let raw = (self.overlayCommitted + self.overlayPartial).trimmingCharacters(in: .whitespacesAndNewlines)
-                let allWords = self.committedWords + self.partialWords
                 self.overlayCommitted = ""
                 self.overlayPartial = ""
-                self.committedWords.removeAll()
-                self.partialWords.removeAll()
-                self.lastCleanedWordCount = 0
+                self.overlay.hide(after: 0.10)
 
-                guard !raw.isEmpty else {
-                    self.overlay.hide(after: 0.10)
+                logger.info("Inserting text of length \(raw.count, privacy: .public)")
+                if !raw.isEmpty {
+                    let finalText = self.prepareFinalTextForInsertion(raw)
+                    self.insertIntoActiveField(finalText)
+                } else {
                     self.busy = false
                     self.setTitle("🎙")
-                    return
-                }
-
-                let finishInsert: (String) -> Void = { cleaned in
-                    self.overlay.hide(after: 0.10)
-                    logger.info("Inserting text of length \(cleaned.count, privacy: .public)")
-                    let finalText = self.prepareFinalTextForInsertion(cleaned)
-                    self.insertIntoActiveField(finalText)
-                }
-
-                if self.smartCleanupEnabled && !allWords.isEmpty {
-                    self.cleaner.clean(words: allWords, fallbackText: raw, completion: finishInsert)
-                } else {
-                    finishInsert(raw)
                 }
             }
         }
@@ -720,7 +648,6 @@ final class Dictation: NSObject, NSApplicationDelegate {
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
-        cleaner?.stop()
         overlay.hide(after: 0)
         NSApp.terminate(nil)
     }

@@ -928,18 +928,15 @@ fn sample_backdrop_is_light(x: i32, y: i32, w: i32, h: i32) -> bool {
         }
         let mut lum_sum = 0.0f64;
         let mut count = 0u32;
-        for gx in 0..5 {
-            for gy in 0..3 {
-                let px = x + (w * (gx * 2 + 1)) / 10;
-                let py = y + (h * (gy * 2 + 1)) / 6;
-                let color = GetPixel(hdc, px, py);
-                if color.0 != 0xFFFF_FFFF {
-                    let r = (color.0 & 0xFF) as f64;
-                    let g = ((color.0 >> 8) & 0xFF) as f64;
-                    let b = ((color.0 >> 16) & 0xFF) as f64;
-                    lum_sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-                    count += 1;
-                }
+        let py = y + h / 2;
+        for px in [x + w / 5, x + w / 2, x + (w * 4) / 5] {
+            let color = GetPixel(hdc, px, py);
+            if color.0 != 0xFFFF_FFFF {
+                let r = (color.0 & 0xFF) as f64;
+                let g = ((color.0 >> 8) & 0xFF) as f64;
+                let b = ((color.0 >> 16) & 0xFF) as f64;
+                lum_sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+                count += 1;
             }
         }
         let _ = ReleaseDC(HWND::default(), hdc);
@@ -974,5 +971,16 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WM_COMMAND};
+    unsafe {
+        if msg == WM_APP + 6 {
+            let _ = PostMessageW(hwnd, WM_APP + 10, wparam, lparam);
+            return LRESULT(0);
+        }
+        if msg == WM_COMMAND {
+            let _ = PostMessageW(hwnd, WM_APP + 11, wparam, lparam);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
 }

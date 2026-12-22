@@ -1,8 +1,7 @@
 param(
     [Parameter(Mandatory = $false)]
     [string]$TargetDir = $PSScriptRoot,
-    [switch]$Force,
-    [switch]$SkipCleaner
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,27 +9,26 @@ $ErrorActionPreference = "Stop"
 
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
-$speechUrl  = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz"
-$vadUrl     = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+$speechUrl = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz"
+$vadUrl    = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 
-$cleanerBaseUrl = "https://huggingface.co/Vasiliy585/tinydictation-cleaner-mdeberta-v3/resolve/main"
-$cleanerOnnxUrl = "$cleanerBaseUrl/cleaner_fp16.onnx"
-$cleanerTokUrl  = "$cleanerBaseUrl/tokenizer.json"
-$cleanerCfgUrl  = "$cleanerBaseUrl/cleaner_config.json"
+$speechDest = Join-Path $TargetDir "speech.model"
+$speechGz   = Join-Path $TargetDir "speech.model.gz"
+$vadDest    = Join-Path $TargetDir "vad.model"
 
-$speechDest  = Join-Path $TargetDir "speech.model"
-$speechGz    = Join-Path $TargetDir "speech.model.gz"
-$vadDest     = Join-Path $TargetDir "vad.model"
-$cleanerOnnx = Join-Path $TargetDir "cleaner_fp16.onnx"
-$cleanerTok  = Join-Path $TargetDir "tokenizer.json"
-$cleanerCfg  = Join-Path $TargetDir "cleaner_config.json"
-
-function Download-FileWithProgress {
+function Download-Fast {
     param([string]$Url, [string]$OutFile, [string]$Label, [int]$MinBytes = 100)
     Write-Host "Downloading $Label..." -ForegroundColor Cyan
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
-    $ProgressPreference = 'Continue'
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -fL --retry 3 --retry-delay 2 --progress-bar "$Url" -o "$OutFile"
+        if ($LASTEXITCODE -ne 0) {
+            throw "curl.exe failed with exit code $LASTEXITCODE for $Url"
+        }
+    } else {
+        $wc = New-Object System.Net.WebClient
+        $wc.DownloadFile($Url, $OutFile)
+    }
     if (-not (Test-Path $OutFile) -or (Get-Item $OutFile).Length -lt $MinBytes) {
         throw "Downloaded file '$OutFile' looks invalid or incomplete."
     }
@@ -52,7 +50,7 @@ function Expand-GZipFile {
 }
 
 if ($Force -or -not (Test-Path $speechDest)) {
-    Download-FileWithProgress -Url $speechUrl -OutFile $speechGz -Label "TinyASR en-ru-uk (~32 MB)" -MinBytes 1000000
+    Download-Fast -Url $speechUrl -OutFile $speechGz -Label "TinyASR en-ru-uk (~32 MB)" -MinBytes 1000000
     Expand-GZipFile -InFile $speechGz -OutFile $speechDest
     Remove-Item -Force $speechGz
     Write-Host "Saved: $speechDest" -ForegroundColor Green
@@ -61,31 +59,8 @@ if ($Force -or -not (Test-Path $speechDest)) {
 }
 
 if ($Force -or -not (Test-Path $vadDest)) {
-    Download-FileWithProgress -Url $vadUrl -OutFile $vadDest -Label "Silero VAD (~2 MB)" -MinBytes 100000
+    Download-Fast -Url $vadUrl -OutFile $vadDest -Label "Silero VAD (~2 MB)" -MinBytes 100000
     Write-Host "Saved: $vadDest" -ForegroundColor Green
 } else {
     Write-Host "Already exists: $vadDest" -ForegroundColor DarkGray
-}
-
-if (-not $SkipCleaner) {
-    if ($Force -or -not (Test-Path $cleanerOnnx)) {
-        Download-FileWithProgress -Url $cleanerOnnxUrl -OutFile $cleanerOnnx -Label "mDeBERTa cleaner FP16 ONNX (~531 MB)" -MinBytes 10000000
-        Write-Host "Saved: $cleanerOnnx" -ForegroundColor Green
-    } else {
-        Write-Host "Already exists: $cleanerOnnx" -ForegroundColor DarkGray
-    }
-
-    if ($Force -or -not (Test-Path $cleanerTok)) {
-        Download-FileWithProgress -Url $cleanerTokUrl -OutFile $cleanerTok -Label "mDeBERTa tokenizer.json (~16 MB)" -MinBytes 100000
-        Write-Host "Saved: $cleanerTok" -ForegroundColor Green
-    } else {
-        Write-Host "Already exists: $cleanerTok" -ForegroundColor DarkGray
-    }
-
-    if ($Force -or -not (Test-Path $cleanerCfg)) {
-        Download-FileWithProgress -Url $cleanerCfgUrl -OutFile $cleanerCfg -Label "mDeBERTa cleaner_config.json" -MinBytes 10
-        Write-Host "Saved: $cleanerCfg" -ForegroundColor Green
-    } else {
-        Write-Host "Already exists: $cleanerCfg" -ForegroundColor DarkGray
-    }
 }
